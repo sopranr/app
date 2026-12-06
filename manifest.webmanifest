@@ -1,0 +1,17 @@
+{
+  "name": "Fazenda Três Passos",
+  "short_name": "Três Passos",
+  "description": "Gestão do rebanho Braford da Fazenda Três Passos",
+  "lang": "pt-BR",
+  "start_url": "./#/painel",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#1B1F1C",
+  "theme_color": "#1B1F1C",
+  "icons": [
+    {"src": "icone-192.png", "sizes": "192x192", "type": "image/png"},
+    {"src": "icone-512.png", "sizes": "512x512", "type": "image/png"},
+    {"src": "icone-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"}
+  ]
+}
