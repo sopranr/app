@@ -2137,8 +2137,11 @@ function lerSexoCria(s){const n=normH(s);if(!n)return '';if(/^(m|macho|boi|t|ter
 function lerTipoRep(s,rod){const n=normH(s);if(/iatf/.test(n))return 'IATF';if(/monta|cobert|repasse|touro/.test(n))return 'Cobertura (monta natural)';if(/^ia$|insemin/.test(n))return 'Inseminação (IA)';
   if(/repasse/i.test(rod||''))return 'Cobertura (monta natural)';return ''}
 function dataPlan(v){v=String(v??'').trim();if(!v)return '';if(/^\d{4,6}([.,]\d+)?$/.test(v)){const n=Number(v.replace(',','.'));if(n>20000&&n<80000)return lerData(serialData(n))}return lerData(v)}
+// número da planilha: "210:" → 210, " 47." → 47 (sobra de digitação)
+const limpaNum=v=>String(v??'').trim().replace(/^[\s:;.,\-_*#'"]+|[\s:;.,\-_*#'"]+$/g,'');
+const PESO_MIN=150,PESO_MAX=1200; // vaca adulta: fora disso é quase sempre erro de digitação (58,5 → 585)
 function processarLote(linhas,op={}){
-  const real=DB;const R={vacasNovas:0,vacasExist:0,criasNovas:0,criasLigadas:0,criasExist:0,iaNovas:0,iaExist:0,toques:0,pesagens:0,notas:0,erros:[],avisos:[],perguntas:[],linhas:[],touros:{},datas:{}};
+  const real=DB;const R={vacasNovas:0,vacasExist:0,criasNovas:0,criasLigadas:0,criasExist:0,iaNovas:0,iaExist:0,toques:0,pesagens:0,pesExist:0,pulados:0,notas:0,erros:[],avisos:[],perguntas:[],pergPeso:[],linhas:[],touros:{},datas:{},datasPeso:{},novas:[],modo:op.pesagem?'pesagem':'lote'};
   if(!op.aplicar)DB=JSON.parse(JSON.stringify(real));
   try{
     const t=hoje(),pode=op.podeCriar!==false&&ehAdm(),escolhas=op.escolhas||{},vistos={};
@@ -2157,19 +2160,35 @@ function processarLote(linhas,op={}){
       const dToq=dataPlan(L.dataToque);if(dToq===null)return err(`data do toque "${L.dataToque}" não foi entendida`);
       if(dToq&&dToq>t)return err('data do toque está no futuro');
       const nasc=dataPlan(L.nasc);if(nasc===null)return err(`nascimento "${L.nasc}" não foi entendido`);
-      const peso=L.peso?lerNum(L.peso):'';if(L.peso&&!(peso>0&&peso<=1500))return err(`peso "${L.peso}" inválido`);
+      if(L.pular){st.c='warn';st.msgs.push('linha pulada');R.pulados++;return}
+      const peso=L.peso?lerNum(L.peso):'';if(L.peso&&!(peso>0&&peso<=1500)&&!(op.pesagem&&peso>1500&&peso<100000))return err(`peso "${L.peso}" inválido`);
+      const dPes=dataPlan(L.dataPeso);if(dPes===null)return err(`data da pesagem "${L.dataPeso}" não foi entendida (use dd/mm/aaaa)`);
+      if(dPes&&dPes>t)return err(`data da pesagem ${fData(dPes)} está no futuro`);
+      const ehCria=op.pesagem&&/^(tern|bez|cria|filh)/.test(normH(L.categoria||''));
+      // peso de vaca fora do normal: pergunta (corrigir ou pular), nunca importa calado
+      if(peso>0&&!ehCria&&!L.pesoOk&&(peso<PESO_MIN||peso>PESO_MAX)){const sug=peso<PESO_MIN&&peso*10>=PESO_MIN&&peso*10<=PESO_MAX?peso*10:peso>PESO_MAX&&peso/10>=PESO_MIN&&peso/10<=PESO_MAX?peso/10:'';
+        R.pergPeso.push({ref:L.ref,rot:st.rot,txt:limpaNum(L.vaca),peso,orig:L.peso,sug});st.c='ask';st.msgs.push(`peso ${fNum(peso)} kg fora do normal para vaca (${fNum(PESO_MIN)} a ${fNum(PESO_MAX)} kg)`);return}
+      if(op.pesagem&&peso>0&&!dPes&&!op.dataPeso)return err('falta a data da pesagem');
+      if(ehCria){const cb=limpaNum(L.vaca);const cc=porBrincoTodos(cb,'cria').filter(a=>a.situacao==='ativo');
+        if(cc.length!==1)return err(cc.length?`há ${cc.length} crias ativas com o número ${cb}`:`a cria ${cb} não está cadastrada`);
+        st.vaca=brincoTxt(cc[0]);st.animalId=cc[0].id;const dp=dPes||op.dataPeso||t;
+        if(!(peso>0))return;if(DB.pesagens.some(x=>x.animalId===cc[0].id&&x.data===dp)){R.pesExist++;st.msgs.push('pesagem já estava no app');return}
+        DB.pesagens.push({id:uid(),animalId:cc[0].id,data:dp,peso});R.pesagens++;R.datasPeso[dp]=(R.datasPeso[dp]||0)+1;st.msgs.push(`pesagem ${fNum(peso)} kg`);return}
       if(!dt&&(String(L.touro||'').trim()||diag))return err('falta a data da inseminação');
       const touro=canonT(L.touro);
       // 2) a vaca
       let mae=null,b='';
       if(L.animalId){mae=porId(L.animalId);if(!mae)return err('animal não encontrado')}
       else{
-        b=String(L.vaca??'').trim();if(!b)return err('sem o número da vaca');
+        b=limpaNum(L.vaca);if(!b)return err('sem o número da vaca');
+        // 09 → 9 (zero à esquerda), a não ser que exista mesmo um brinco 09
+        // (no lote de IA só quando a 9 já existe: 0123 e 123 novas na mesma planilha continuam virando pergunta)
+        if(/^0+\d+$/.test(b)&&!porBrincoTodos(b,'adulto').length){const z=b.replace(/^0+(?=\d)/,'');if(op.pesagem||porBrincoTodos(z,'adulto').some(a=>a.situacao==='ativo'))b=z}
         let cand=porBrincoTodos(b,'adulto').filter(a=>a.situacao==='ativo');
         if(!cand.length){
           // 102 → 102R? e também zeros à esquerda: 102 ↔ 0102 (o Excel guarda 0102 como 102)
           const nb=normB(b),nz=nb.replace(/^0+(?=\d)/,''),re=new RegExp('^0*'+reEsc(nz)+'[a-z]{0,3}$'),zz=x=>normB(x).replace(/^0+(?=\d)/,'');
-          const sug=(DB.animais.find(a=>a.situacao==='ativo'&&grupoDe(a)==='adulto'&&normB(a.brinco)!==nb&&re.test(normB(a.brinco)))||{}).brinco||linhas.map(x=>String(x.vaca??'').trim()).find(x=>normB(x)!==nb&&re.test(normB(x)));
+          const sug=(DB.animais.find(a=>a.situacao==='ativo'&&grupoDe(a)==='adulto'&&normB(a.brinco)!==nb&&re.test(normB(a.brinco)))||{}).brinco||linhas.map(x=>String(x.vaca??'').trim()).map(limpaNum).find(x=>normB(x)!==nb&&re.test(normB(x)));
           if(sug){let e=escolhas[nb];
             // 0123 e 123 na mesma planilha: uma pergunta só; "não" vale para as duas
             const mutua=zz(sug)===nz;if(!e&&mutua&&escolhas[normB(sug)]==='novo')e='novo';
@@ -2182,19 +2201,22 @@ function processarLote(linhas,op={}){
       }
       const chave=(mae?mae.id:'n:'+normB(b))+'|'+dt;
       if(dt&&vistos[chave])return err(`a vaca ${mae?mae.brinco:b} aparece duas vezes neste lote (${vistos[chave]})`);
-      if(mae&&(mae.sexo==='M'||mae.categoria==='touro'))return err(`${mae.brinco} é touro, não pode ser inseminado`);
+      const chP='p|'+(mae?mae.id:'n:'+normB(b))+'|'+(dPes||op.dataPeso||'');
+      if(op.pesagem&&peso>0&&vistos[chP])return err(`a vaca ${mae?mae.brinco:b} aparece duas vezes nesta pesagem (${vistos[chP]})`);
+      if(op.pesagem&&peso>0)vistos[chP]=st.rot;
+      if(mae&&(mae.sexo==='M'||mae.categoria==='touro')&&(dt||diag||limpaNum(L.cria)))return err(`${mae.brinco} é touro, não pode ser inseminado`);
       if(!mae){
         if(!pode)return err(`a vaca ${b} não está cadastrada${ehAdm()?'':' (só o ADM cadastra animais)'}`);
         const cs=normH(L.categoria);if(/^(tour|tern|bez)/.test(cs))return err(`categoria "${L.categoria}" não é vaca nem novilha`);
         mae={id:uid(),brinco:b,chip:'',nome:String(L.nome||'').trim(),sexo:'F',categoria:/^novilh/.test(cs)?'novilha':'vaca',raca:'Braford',nasc:L.cria?'':(nasc||''),mae:'',maeId:'',pai:'',pasto:L.pasto?pastoPorNome(L.pasto,true):(op.pasto||''),origem:'nao_informado',situacao:'ativo',dataSaida:'',causaMorte:'',obs:''};
-        DB.animais.push(mae);R.vacasNovas++;st.nova=true;st.msgs.push('vaca nova');
+        DB.animais.push(mae);R.vacasNovas++;R.novas.push(b);st.nova=true;st.msgs.push('vaca nova');
       }else{R.vacasExist++;if(L.nome&&!mae.nome)mae.nome=String(L.nome).trim();
         if(L.pasto){const p=pastoPorNome(L.pasto,pode);if(p&&mae.pasto!==p)mae.pasto=p}}
       if(dt){vistos[chave]=st.rot;vistos[mae.id+'|'+dt]=st.rot}
       st.vaca=mae.brinco;st.animalId=mae.id;
       if(!dt&&op.temData&&!String(L.obs||'').trim())avisa(`vaca ${mae.brinco} sem data da IA: ${st.nova?'só será cadastrada':'nenhuma inseminação lançada'}`);
       // 3) a cria ao pé
-      const cb=String(L.cria??'').trim();
+      const cb=limpaNum(L.cria);
       if(cb){let cria=null;const cc=porBrincoTodos(cb,'cria').filter(a=>a.situacao==='ativo');
         const minha=cc.find(x=>maeDe(x)===mae);
         if(minha){cria=minha;if(!cria.maeId)cria.maeId=mae.id;R.criasExist++}
@@ -2217,14 +2239,23 @@ function processarLote(linhas,op={}){
         if(duvida)avisa(`toque "${String(L.toque).trim()}" tem dúvida (?): ficou aguardando`);
         if(diag&&!r.partoData&&(r.diagnostico!==diag||(dToq&&r.dataDiag!==dToq))){r.diagnostico=diag;r.dataDiag=dToq||addDias(dt,DIAS_TOQUE);r.previsao=diag==='Prenhe'?addDias(dt,GESTACAO):'';R.toques++;st.msgs.push('toque: '+diag.toLowerCase())}
       }else if(obs){if(!String(mae.obs||'').includes(obs)){mae.obs=(mae.obs?mae.obs+' · ':'')+obs;R.notas++}st.msgs.push('anotado na ficha: '+obs)}
-      if(peso>0){const dp=dt||t;if(!DB.pesagens.some(x=>x.animalId===mae.id&&x.data===dp)){DB.pesagens.push({id:uid(),animalId:mae.id,data:dp,peso});R.pesagens++}}
+      if(peso>0){const dp=dPes||dt||op.dataPeso||t;if(!DB.pesagens.some(x=>x.animalId===mae.id&&x.data===dp)){DB.pesagens.push({id:uid(),animalId:mae.id,data:dp,peso});R.pesagens++;R.datasPeso[dp]=(R.datasPeso[dp]||0)+1;st.msgs.push(`pesagem ${fNum(peso)} kg${L.pesoCorr?` (corrigido de ${L.pesoCorr})`:''}`)}
+        else{R.pesExist++;st.msgs.push('pesagem já estava no app')}}
     });
     R.mudou=R.vacasNovas+R.criasNovas+R.criasLigadas+R.iaNovas+R.toques+R.pesagens+R.notas;
     if(op.aplicar&&R.mudou)salvar();
   }finally{if(!op.aplicar)DB=real}
   return R;
 }
+function resumoPesagemHTML(R,ja){
+  const ds=Object.keys(R.datasPeso).sort().map(fData).join(', ');
+  const it=[R.pesagens?pl(R.pesagens,'pesagem','pesagens')+(ds?` (${ds})`:''):'',R.vacasNovas?pl(R.vacasNovas,'vaca nova','vacas novas'):'',R.criasNovas?pl(R.criasNovas,'bezerro novo','bezerros novos'):'',R.criasLigadas?pl(R.criasLigadas,'bezerro ligado à mãe','bezerros ligados à mãe'):'',R.notas?pl(R.notas,'anotação na ficha','anotações na ficha'):''].filter(Boolean);
+  const ok=R.mudou>0;
+  return `<div class="alerta ${ok?'ok':'warn'}"><div class="bolinha">${ic(ok?'check':'info')}</div><div><b>${ok?(ja?'Feito: ':'Vai registrar: ')+it.join(' · '):'Nada novo: essas pesagens já estão no app'}</b>
+    <small>Só pesagens: nenhuma inseminação nem toque será lançado. ${R.vacasExist?pl(R.vacasExist,'vaca já estava cadastrada','vacas já estavam cadastradas')+'. ':''}${R.pesExist?pl(R.pesExist,'pesagem já estava','pesagens já estavam')+' no app (mesma vaca e data). ':''}${R.pulados?pl(R.pulados,'linha pulada','linhas puladas')+'.':''}</small></div></div>`;
+}
 function resumoLoteHTML(R,ja){
+  if(R.modo==='pesagem')return resumoPesagemHTML(R,ja);
   const it=[[R.vacasNovas,'vaca nova','vacas novas'],[R.criasNovas,'bezerro novo ligado à mãe','bezerros novos ligados à mãe'],[R.criasLigadas,'bezerro já cadastrado ligado à mãe','bezerros já cadastrados ligados à mãe'],[R.iaNovas,'inseminação','inseminações'],[R.toques,'resultado de toque','resultados de toque'],[R.pesagens,'pesagem','pesagens'],[R.notas,'anotação na ficha','anotações na ficha']].filter(x=>x[0]);
   const ex=R.vacasExist+R.iaExist;
   const tr=Object.entries(R.touros).sort((a,b)=>b[1]-a[1]);
@@ -2234,6 +2265,11 @@ function resumoLoteHTML(R,ja){
 function errosHTML(R,max=30,ja){
   const L=R.erros.concat(R.avisos);if(!L.length)return '';
   return `<div class="alerta ${R.erros.length?'bad':'warn'}" style="margin-top:8px"><div class="bolinha">${ic('alerta')}</div><div><b>${R.erros.length?(ja?pl(R.erros.length,'linha com problema foi pulada','linhas com problema foram puladas'):pl(R.erros.length,'linha com problema será pulada','linhas com problema serão puladas')):'Atenção'}</b><small>${L.slice(0,max).map(esc).join('<br>')}${L.length>max?`<br>… e mais ${L.length-max}`:''}</small></div></div>`;
+}
+function pergPesoHTML(R){
+  return R.pergPeso.map(p=>`<div class="perg" data-pperg="${p.ref}"><b>${esc(p.rot)} · vaca ${esc(p.txt)}: peso ${esc(fNum(p.peso))} kg está fora do normal para vaca adulta (${fNum(PESO_MIN)} a ${fNum(PESO_MAX)} kg). Qual é o peso certo?</b>
+    <span class="flex" style="gap:6px;flex:1 1 220px"><input type="text" inputmode="decimal" data-pval="${p.ref}" value="${p.sug?esc(String(p.sug).replace('.',',')):''}" placeholder="Peso (kg)" aria-label="Peso certo da vaca ${esc(p.txt)}" style="min-width:0;flex:1 1 90px"><button type="button" class="btn peq" data-pok="${p.ref}">Usar este peso</button></span>
+    <button type="button" class="btn peq sec" data-pskip="${p.ref}">Pular esta linha</button></div>`).join('');
 }
 function perguntasHTML(R,escolhas){
   return R.perguntas.map(p=>`<div class="perg"><b>A vaca ${esc(p.txt)} não existe. É a ${esc(p.sug)}?</b><button type="button" class="btn peq ${escolhas[p.b]==='usar'?'':'sec'}" data-esc="${esc(p.b)}" data-v="usar">Sim, é a ${esc(p.sug)}</button><button type="button" class="btn peq ${escolhas[p.b]==='novo'?'':'sec'}" data-esc="${esc(p.b)}" data-v="novo">Não, cadastrar ${esc(p.txt)}</button></div>`).join('');
@@ -2497,42 +2533,80 @@ function msgErroPlanilha(e){const m=e&&e.message;
   return 'Não consegui ler esta planilha. Confira se é um arquivo .xlsx ou .csv do Excel.'}
 
 /* ---------- Colunas: reconhece os nomes que o pessoal usa ---------- */
-const CAMPOS_LOTE=[['vaca','Vaca / mãe (número)'],['cria','Bezerro ao pé (número)'],['criaSexo','Sexo do bezerro'],['data','Data da IA'],['touro','Touro / sêmen'],['rodada','Rodada (1ª IATF…)'],['tipo','Tipo (IA, IATF, monta)'],['toque','Toque (prenhe/vazia)'],['dataToque','Data do toque'],['nasc','Nascimento'],['peso','Peso (kg)'],['pasto','Pasto / lote'],['nome','Nome'],['categoria','Categoria (vaca/novilha)'],['obs','Observação']];
+const CAMPOS_LOTE=[['vaca','Vaca / mãe (número)'],['cria','Bezerro ao pé (número)'],['criaSexo','Sexo do bezerro'],['data','Data da IA'],['dataPeso','Data da pesagem'],['touro','Touro / sêmen'],['rodada','Rodada (1ª IATF…)'],['tipo','Tipo (IA, IATF, monta)'],['toque','Toque (prenhe/vazia)'],['dataToque','Data do toque'],['nasc','Nascimento'],['peso','Peso (kg)'],['pasto','Pasto / lote'],['nome','Nome'],['categoria','Categoria (vaca/novilha)'],['obs','Observação']];
 const NOME_CAMPO=Object.fromEntries(CAMPOS_LOTE);
 function campoDoCab(h){const s=normH(h);if(!s)return '';const w=s.split('_');const tem=(...k)=>k.some(x=>w.includes(x));const ini=(...k)=>k.some(x=>w.some(y=>y.startsWith(x)));
   if(ini('toque','diagn')&&(tem('data','dia')))return 'dataToque';
   if(ini('nasc'))return 'nasc';
   if(tem('sexo'))return 'criaSexo';
   if(ini('bezerr','ternei','cria','filh'))return 'cria';
-  if(ini('toque','diagn','prenh','resultad')||tem('dg','pv')||s==='p_v')return 'toque';
+  if(ini('toque','diagn','prenh','resultad')||tem('dg')||s==='p_v')return 'toque';
   if(ini('touro','semen','reprodutor')||tem('pai'))return 'touro';
   if(ini('rodada','protocolo','etapa','repasse'))return 'rodada';
-  if(tem('data','dia','ia','iatf')||ini('insemin'))return 'data';
-  if(ini('peso')||tem('kg'))return 'peso';
+  if(ini('pesag')&&!tem('kg')||(tem('data','dia')&&ini('peso','balanc')))return 'dataPeso';
+  if(tem('data','dia','ia','iatf','fecha')||ini('insemin'))return 'data';
+  if(ini('peso')||tem('kg','pv','pesagem'))return 'peso';
   if(ini('pasto','lote','potreiro','invernada','piquete'))return 'pasto';
   if(tem('nome'))return 'nome';
   if(ini('categ'))return 'categoria';
   if(tem('tipo'))return 'tipo';
   if(ini('obs','nota','coment'))return 'obs';
-  if(ini('vaca','brinco','numero','matriz','mae','femea','novilha','animal')||tem('n','no','nr','num','n_o','id'))return 'vaca';
+  if(ini('vaca','brinco','numero','matriz','mae','femea','novilha','animal','ident','idv')||tem('n','no','nr','num','n_o','id','ref','rp'))return 'vaca';
   return '';
 }
-function mapaAuto(cab){const usado=new Set();return (cab||[]).map(h=>{const c=campoDoCab(h);if(!c||usado.has(c))return '';usado.add(c);return c})}
-function achaCabecalho(linhas){for(let i=0;i<Math.min(linhas.length,20);i++){const c=new Set((linhas[i]||[]).map(campoDoCab).filter(Boolean));if(c.size>=2)return i}return Math.max(0,linhas.findIndex(l=>l.filter(Boolean).length>=2))}
+const SINAL_IA=['touro','rodada','toque','tipo','dataToque'];
+function mapaAuto(cab){const usado=new Set();const m=(cab||[]).map(h=>{const c=campoDoCab(h);if(!c||usado.has(c))return '';usado.add(c);return c});
+  // "Data" sozinha: numa planilha com peso e sem touro/rodada/toque é a data da PESAGEM, não da IA
+  const i=m.indexOf('data');
+  if(i>=0&&/^(data|dia|fecha|dt)$/.test(normH(cab[i]))&&m.includes('peso')&&!m.includes('dataPeso')&&!SINAL_IA.some(k=>m.includes(k)))m[i]='dataPeso';
+  return m}
+// tipo da planilha: lote de IA (vaca + data da IA + touro/rodada/toque) ou pesagem (número + peso)
+function modoIMP(){const m=IMP.map,tem=k=>m.includes(k);
+  const sinal=temSinalIA(m,IMP.abas[IMP.aba].linhas,IMP.cab)||IMP.manual.has('data')||!!IMP.pad.touro||!!IMP.pad.rodada&&tem('data');
+  const ia=sinal&&(tem('data')||!!IMP.pad.data);
+  return {ia,pesagem:!ia&&tem('peso'),dataSemSinal:tem('data')&&!sinal}}
+function achaCabecalho(linhas){const nC=l=>new Set((l||[]).map(campoDoCab).filter(Boolean)).size;
+  const pareceCab=l=>!(l||[]).some(v=>/^\d+([.,]\d+)?$/.test(String(v).trim())||dataPlan(v));
+  for(let i=0;i<Math.min(linhas.length,20);i++){if(nC(linhas[i])>=2){
+    // cabeçalho em duas linhas (grupo mesclado em cima, nomes embaixo): fica com a de baixo se ela tem mais colunas conhecidas
+    while(i+1<linhas.length&&pareceCab(linhas[i+1])&&nC(linhas[i+1])>nC(linhas[i]))i++;return i}}
+  return Math.max(0,linhas.findIndex(l=>l.filter(Boolean).length>=2))}
+// valores da coluna i abaixo do cabeçalho
+function valsCol(linhas,cab,i){const o=[];for(let r=cab+1;r<linhas.length;r++){const v=String((linhas[r]||[])[i]??'').trim();if(v)o.push(v)}return o}
+// sinal de IA só conta se a coluna tem algum valor (coluna "Touro" vazia não faz da pesagem um lote de IA);
+// "Tipo" só é sinal se os valores são IA/IATF/monta
+function temSinalIA(m,linhas,cab){return SINAL_IA.some(k=>{const i=m.indexOf(k);if(i<0)return false;const v=valsCol(linhas,cab,i);if(!v.length)return false;
+  return k!=='tipo'||v.some(x=>/iatf|insemin|^ia$|monta|cobert|repasse/.test(normH(x)))})}
+// ajusta o mapa automático olhando os valores (não só o nome da coluna)
+function mapaPlan(linhas,cab){const m=mapaAuto(linhas[cab]),h=linhas[cab]||[];
+  // "Tipo" com Vaca/Terneiro/Novilha é a categoria do animal, não o tipo de inseminação
+  const it=m.indexOf('tipo');if(it>=0&&!m.includes('categoria')){const v=valsCol(linhas,cab,it);if(v.length&&v.every(x=>/^(vaca|novilh|tern|bez|cria|touro|boi|garrot|matriz|femea|macho)/.test(normH(x))))m[it]='categoria'}
+  // "Pesagem" com 426, 466… é o peso, não a data
+  ['dataPeso','data'].forEach(k=>{const i=m.indexOf(k);if(i<0||m.includes('peso'))return;const v=valsCol(linhas,cab,i);
+    if(v.length&&v.every(x=>/^\d{1,4}([.,]\d+)?$/.test(x)&&lerNum(x)>0&&lerNum(x)<3000)&&(k==='dataPeso'||ehCabPeso(h[i])))m[i]='peso'});
+  // "Data" sozinha com peso e sem sinal de IA (com valores): é a data da pesagem
+  const i=m.indexOf('data');
+  if(i>=0&&/^(data|dia|fecha|dt)$/.test(normH(h[i]))&&m.includes('peso')&&!m.includes('dataPeso')&&!temSinalIA(m,linhas,cab))m[i]='dataPeso';
+  return m}
+function ehCabPeso(x){const n=normH(x);return /pes|kg/.test(n)}
 function rodadaDoTexto(s){s=String(s||'');const m=s.match(/\b([1-9])\s*[ªºa°]?\s*iatf\b/i);if(m)return m[1]+'ª IATF';if(/repasse/i.test(s))return 'Repasse/touro';return ''}
 function dataDoTexto(s){const m=String(s||'').match(/\b(\d{1,2})[\/.](\d{1,2})[\/.](\d{2,4})\b/);return m?lerData(m[0].replace(/\./g,'/'))||'':''}
 let IMP=null;
-function novoIMP(nome,abas){IMP={nome,abas,aba:0,res:null,esc:{}};prepAba()}
-function prepAba(){const a=IMP.abas[IMP.aba];IMP.cab=achaCabecalho(a.linhas);IMP.map=mapaAuto(a.linhas[IMP.cab]);
-  const topo=[a.nome,...a.linhas.slice(0,IMP.cab).map(l=>l.join(' '))].join(' ');IMP.pad={data:dataDoTexto(topo),touro:'',rodada:rodadaDoTexto(topo)};IMP.res=null}
+function novoIMP(nome,abas){IMP={nome,abas,aba:0,res:null,esc:{},pfix:{},semNovas:false};prepAba()}
+function prepAba(){const a=IMP.abas[IMP.aba];IMP.cab=achaCabecalho(a.linhas);IMP.map=mapaPlan(a.linhas,IMP.cab);IMP.manual=new Set();IMP.pfix={};
+  const topo=[a.nome,...a.linhas.slice(0,IMP.cab).map(l=>l.join(' '))].join(' ');const ip=IMP.map.indexOf('peso'),dP=[ip>=0?dataDoTexto((a.linhas[IMP.cab]||[])[ip]):'',dataDoTexto(topo)].find(x=>x&&x<=hoje());
+  IMP.pad={data:dataDoTexto(topo),touro:'',rodada:rodadaDoTexto(topo),dataPeso:dP||hoje()};IMP.res=null}
+function opIMP(extra){const md=modoIMP();return {escolhas:IMP.esc,temData:md.ia,pesagem:md.pesagem,dataPeso:IMP.map.includes('dataPeso')?'':IMP.pad.dataPeso,podeCriar:!IMP.semNovas,...extra}}
 function linhasIMP(){
-  const a=IMP.abas[IMP.aba],m=IMP.map,out=[],tem=k=>m.includes(k),mz=a.mesc||new Set();
+  const a=IMP.abas[IMP.aba],m=IMP.map,out=[],tem=k=>m.includes(k),mz=a.mesc||new Set(),md=modoIMP();
   for(let r=IMP.cab+1;r<a.linhas.length;r++){const lin=a.linhas[r]||[];if(!lin.some((v,i)=>String(v).trim()&&!mz.has(r+','+i)))continue; // só valor repetido de célula mesclada: linha vazia
     const o={rot:'Linha '+(r+1),ref:r};m.forEach((k,i)=>{if(k&&lin[i]!=null&&String(lin[i]).trim()!=='')o[k]=String(lin[i]).trim()});
     if(!Object.keys(o).some(k=>!['rot','ref'].includes(k)))continue;
-    if(!o.vaca&&!o.cria&&!o.data&&!o.touro)continue; // linha de total ou comentário solto
+    if(!o.vaca&&!o.cria&&!o.data&&!o.touro&&!o.peso)continue; // linha de total ou comentário solto
     if(/^(total|soma|subtotal|m[eé]dia|resumo)\b/i.test(o.vaca||''))continue;
-    if(!tem('data')&&IMP.pad.data&&(o.touro||IMP.pad.touro)&&!/n[aã]o\s+insemin|implante/i.test(o.obs||''))o.data=IMP.pad.data;
+    if(!md.ia)delete o.data; // sem touro/rodada/toque: a data não é de inseminação (não cria IA nem toque)
+    const pf=IMP.pfix[r];if(pf==='pular')o.pular=true;else if(pf&&o.peso){o.pesoCorr=o.peso;o.peso=pf}
+    if(!tem('data')&&md.ia&&IMP.pad.data&&(o.touro||IMP.pad.touro)&&!/n[aã]o\s+insemin|implante/i.test(o.obs||''))o.data=IMP.pad.data;
     if(!tem('touro')&&IMP.pad.touro&&o.data)o.touro=IMP.pad.touro;
     if(!o.rodada&&IMP.pad.rodada&&o.data)o.rodada=IMP.pad.rodada;
     const ms=m.filter((k,i)=>k&&mz.has(r+','+i));if(ms.length)o.mesc=ms;
@@ -2557,7 +2631,7 @@ V.alimentar=(p)=>{
       <a class="card tile" href="#/form/sanidade"><span class="bol">${ic('seringa')}</span><b>Vacina / remédio</b><small>Um ou vários animais</small></a>
       <a class="card tile" href="#/form/parto"><span class="bol verm">${ic('parto')}</span><b>Parto</b><small>Nascimento de terneiro</small></a>
     </div>`};
-  if(sub==='excel')return {titulo:'Importar planilha',voltar:'#/alimentar',html:`<h2 style="font-size:24px;margin-bottom:4px">Importar planilha do Excel</h2><p class="muted" style="margin:0 0 14px">Uma linha por vaca: número da vaca, cria ao pé, data da IA, touro, rodada e toque. O app mostra antes o que vai criar.</p>
+  if(sub==='excel')return {titulo:'Importar planilha',voltar:'#/alimentar',html:`<h2 style="font-size:24px;margin-bottom:4px" id="impTit">Importar planilha do Excel</h2><p class="muted" style="margin:0 0 14px">Uma linha por vaca: número da vaca, cria ao pé, data da IA, touro, rodada e toque. Ou uma pesagem: número da vaca e peso. O app mostra antes o que vai criar.</p>
     <div class="card"><button class="btn bloco" id="escArq" style="min-height:64px;font-size:18px">${ic('planilha')}Escolher a planilha (.xlsx ou .csv)</button><input type="file" id="arqPlan" accept=".xlsx,.xls,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" class="oculto">
       <div class="flex wrap" style="gap:8px;margin-top:10px"><button class="btn sec peq" id="baixaModelo">${ic('exportar','sm')}Baixar modelo (CSV que abre no Excel)</button><a class="btn sec peq" href="#/dados">${ic('planilha','sm')}Outros tipos de planilha e exportar</a></div>
       <p class="peq muted" style="margin:10px 0 0;overflow-wrap:anywhere">Colunas do modelo: ${COLS_MODELO.join(' · ')}<br>Exemplo de linha: ${EX_MODELO.map(v=>v||'(vazio)').join(' ; ')}</p></div>
@@ -2579,48 +2653,65 @@ function desenharImp(){
   const el=$('#impArea');if(!el||!IMP)return;
   const a=IMP.abas[IMP.aba],cab=a.linhas[IMP.cab]||[],ncol=Math.max(cab.length,...a.linhas.slice(IMP.cab,IMP.cab+30).map(l=>l.length));
   while(IMP.map.length<ncol)IMP.map.push('');
-  const L=linhasIMP();const R=processarLote(L,{escolhas:IMP.esc,temData:IMP.map.includes('data')});const st={};R.linhas.forEach(s=>st[s.ref]=s);
+  const md=modoIMP(),m=IMP.map,falta=k=>!m.includes(k),pes=md.pesagem,pedeData=pes&&falta('dataPeso');
+  const L=linhasIMP();const R=processarLote(L,opIMP());const st={};R.linhas.forEach(s=>st[s.ref]=s);
+  const tit=$('#impTit');if(tit)tit.textContent=pes?'Pesagem das vacas':'Importar planilha do Excel';
   const ex=i=>a.linhas.slice(IMP.cab+1).map(l=>l[i]).filter(v=>v!==''&&v!=null).slice(0,3).join(', ');
-  const m=IMP.map,falta=k=>!m.includes(k);
-  const prevCols=CAMPOS_LOTE.map(c=>c[0]).filter(k=>m.includes(k));
+  const prevCols=CAMPOS_LOTE.map(c=>c[0]).filter(k=>m.includes(k)&&!(k==='data'&&!md.ia));
   const prev=L.slice(0,12);
   const chipR=s=>`<span class="chip ${s.c==='bad'?'bad':s.c==='ask'?'ask':s.c==='warn'?'warn':'ok'}">${esc(s.msgs.join(' · ')||'nada novo')}</span>`;
   const mL=L.filter(o=>o.mesc),mK=[...new Set(mL.flatMap(o=>o.mesc))].map(k=>NOME_CAMPO[k].replace(/ \(.*\)$/,''));
   const mescH=mL.length?`<div class="calc" style="margin-top:8px">${ic('info','sm')} ${esc(mK.join(' e '))}: ${mK.length>1?'repetidos':'repetido'} das linhas de cima (célula mesclada) em ${pl(mL.length,'linha','linhas')} (${mL[0].ref+1}${mL.length>1?' a '+(mL[mL.length-1].ref+1):''})</div>`:'';
-  el.innerHTML=`${IMP.feito?`<div class="card" id="impFeito" style="margin-top:14px;border:2px solid var(--verde)"><div class="secao-tit">${ic('check')}Planilha importada</div>${resumoLoteHTML(IMP.feito,true)}${errosHTML(IMP.feito,30,true)}
+  // vacas que não estão no app (o ADM decide se cadastra)
+  const novas=(IMP.semNovas?processarLote(L,opIMP({podeCriar:true})):R).novas;
+  const novasH=novas.length?`<div class="perg" style="background:#EEF6EC;border-color:var(--verde)"><b>${novas.length===1?'A vaca':'As vacas'} ${esc(novas.join(', '))} não ${novas.length===1?'está':'estão'} no app.</b><label class="flex" style="gap:8px;align-items:center;cursor:pointer"><input type="checkbox" id="impNovas" ${IMP.semNovas?'':'checked'} style="width:22px;height:22px">Cadastrar como ${novas.length===1?'vaca nova':'vacas novas'}</label></div>`:'';
+  const dataH=pedeData?`<div class="perg" style="margin-top:0;margin-bottom:10px">${campo('Data da pesagem (a planilha não tem a coluna)',`<input type="date" id="padDataPeso" value="${esc(IMP.pad.dataPeso||'')}" max="${hoje()}" required>`)}</div>`:'';
+  const dataIAH=md.dataSemSinal?`<div class="calc" style="margin-top:8px">${ic('info','sm')} A coluna de data não tem touro, rodada nem toque junto: nenhuma inseminação será lançada. <button type="button" class="btn sec peq" id="ehIA" style="margin-left:6px">É data da IA</button></div>`:'';
+  const pend=R.perguntas.length+R.pergPeso.length+(pedeData&&!IMP.pad.dataPeso?1:0);
+  const pergH=R.perguntas.length||R.pergPeso.length?`<div class="secao-tit" style="margin-top:12px;font-size:16px;color:#7A4A00">${ic('alerta','sm')}Responda antes de importar</div>${perguntasHTML(R,IMP.esc)}${pergPesoHTML(R)}`:'';
+  const info=o=>[o.data&&md.ia?o.data:'',o.touro,o.toque?'toque '+o.toque:'',o.peso?o.peso+' kg':'',o.dataPeso?'pesagem '+o.dataPeso:'',o.obs].filter(Boolean).join(' · ');
+  el.innerHTML=`${IMP.feito?`<div class="card" id="impFeito" style="margin-top:14px;border:2px solid var(--verde)"><div class="secao-tit">${ic('check')}${IMP.feito.modo==='pesagem'?'Pesagem importada':'Planilha importada'}</div>${resumoLoteHTML(IMP.feito,true)}${errosHTML(IMP.feito,30,true)}
     <div class="flex wrap" style="gap:8px;margin-top:12px">${Object.keys(IMP.feito.datas).map(d=>`<a class="btn" href="#/toque/${d}">${ic('coracao','sm')}Ver o lote de ${ddmm(d)} no toque</a>`).join('')}<a class="btn sec" href="#/animais">Ver os animais</a><button class="btn sec" id="outraPlan">Importar outra planilha</button><button class="btn sec" id="deNovo">Importar de novo</button></div></div>`:''}
   <div id="impPrev" class="${IMP.feito?'oculto':''}">
-  <div class="card" style="margin-top:14px"><div class="secao-tit">${ic('info')}Antes de importar: ${pl(L.length,'linha','linhas')}</div><p class="peq muted" style="margin:-4px 0 10px;overflow-wrap:anywhere">${esc(IMP.nome)}${IMP.abas.length>1?' · aba '+esc(a.nome):''} · confira as colunas mais abaixo</p>
-    ${resumoLoteHTML(R)}${mescH}${perguntasHTML(R,IMP.esc)}${errosHTML(R)}
-    ${prev.length?`<div class="prev-cards" style="margin-top:10px">${prev.map(o=>{const s=st[o.ref]||{msgs:[],c:'ok'};return `<div class="prev-card"><b>Linha ${o.ref+1} · vaca ${esc(o.vaca||'?')}${o.cria?' + cria '+esc(o.cria):''}</b><small>${esc([o.data,o.touro,o.toque?'toque '+o.toque:'',o.obs].filter(Boolean).join(' · '))}</small>${chipR(s)}</div>`}).join('')}</div>`:''}
+  <div class="card" style="margin-top:14px"><div class="secao-tit">${ic(pes?'balanca':'info')}${pes?'Pesagem das vacas':'Antes de importar'}: ${pl(L.length,'linha','linhas')}</div><p class="peq muted" style="margin:-4px 0 10px;overflow-wrap:anywhere">${esc(IMP.nome)}${IMP.abas.length>1?' · aba '+esc(a.nome):''} · confira as colunas mais abaixo</p>
+    ${dataH}${pedeData&&!IMP.pad.dataPeso?`<div class="erro" style="margin-bottom:8px">Escolha a data da pesagem.</div>`:''}${resumoLoteHTML(R)}${dataIAH}${mescH}${novasH}${pergH}${errosHTML(R)}
+    ${prev.length?`<div class="prev-cards" style="margin-top:10px">${prev.map(o=>{const s=st[o.ref]||{msgs:[],c:'ok'};return `<div class="prev-card"><b>Linha ${o.ref+1} · vaca ${esc(o.vaca||'?')}${o.cria?' + cria '+esc(o.cria):''}</b><small>${esc(info(o))}</small>${chipR(s)}</div>`}).join('')}</div>`:''}
     ${prev.length&&prevCols.length?`<div class="rolar prev-tab" style="margin-top:10px"><table class="tab mini"><thead><tr><th>Linha</th>${prevCols.map(k=>`<th>${esc(NOME_CAMPO[k].replace(/ \(.*\)$/,''))}</th>`).join('')}<th>O que vai acontecer</th></tr></thead><tbody>${prev.map(o=>{const s=st[o.ref]||{msgs:[],c:'ok'};return `<tr><td>${o.ref+1}</td>${prevCols.map(k=>`<td>${esc(o[k]||'')}</td>`).join('')}<td>${chipR(s)}</td></tr>`}).join('')}</tbody></table></div>${L.length>prev.length?`<p class="peq muted">… e mais ${L.length-prev.length} linhas.</p>`:''}`:''}
-    <button class="btn bloco" id="impLote" style="margin-top:14px;min-height:60px;font-size:18px" ${falta('vaca')?'disabled':''}>${ic('importar','sm')}Importar</button>
+    <button class="btn bloco ${pend?'sec':''}" id="impLote" style="margin-top:14px;min-height:60px;font-size:18px" ${falta('vaca')?'disabled':''}>${pend?`${ic('alerta','sm')}Responda ${pend===1?'a pergunta':'as '+pend+' perguntas'} em laranja para importar`:`${ic('importar','sm')}Importar${pes?' pesagem':''}`}</button>
   </div>
   <div class="card" style="margin-top:14px"><div class="secao-tit">${ic('planilha')}Colunas da planilha</div>
     ${IMP.abas.length>1?campo('Qual aba da planilha?',`<select id="impAba">${IMP.abas.map((x,i)=>opt(i,`${x.nome} (${x.linhas.length} linhas)`,IMP.aba)).join('')}</select>`):''}
     <div class="linha2" style="margin-top:8px">${campo('Os títulos das colunas estão na linha',`<select id="impCab">${a.linhas.slice(0,20).map((l,i)=>opt(i,`${i+1}: ${l.filter(Boolean).slice(0,4).join(' · ').slice(0,60)||'(vazia)'}`,IMP.cab)).join('')}</select>`)}
-      ${campo('Rodada (se a planilha não tiver)',`<input id="padRod" list="dlRodI" value="${esc(IMP.pad.rodada)}" placeholder="Automática"><datalist id="dlRodI">${RODADAS.map(v=>`<option value="${v}">`).join('')}</datalist>`)}</div>
-    ${falta('data')||falta('touro')?`<div class="linha2">${falta('data')?campo('Data da inseminação (não achei a coluna)',`<input type="date" id="padData" value="${esc(IMP.pad.data)}" max="${hoje()}">`):''}${falta('touro')?campo('Touro (não achei a coluna)',`<input id="padTouro" value="${esc(IMP.pad.touro)}" list="dlTI"><datalist id="dlTI">${tourosUsados().map(v=>`<option value="${esc(v)}">`).join('')}</datalist>`):''}</div>`:''}
+      ${pes?'':campo('Rodada (se a planilha não tiver)',`<input id="padRod" list="dlRodI" value="${esc(IMP.pad.rodada)}" placeholder="Automática"><datalist id="dlRodI">${RODADAS.map(v=>`<option value="${v}">`).join('')}</datalist>`)}</div>
+    ${!pes&&(falta('data')||falta('touro'))?`<div class="linha2">${falta('data')?campo('Data da inseminação (não achei a coluna)',`<input type="date" id="padData" value="${esc(IMP.pad.data)}" max="${hoje()}">`):''}${falta('touro')?campo('Touro (não achei a coluna)',`<input id="padTouro" value="${esc(IMP.pad.touro)}" list="dlTI"><datalist id="dlTI">${tourosUsados().map(v=>`<option value="${esc(v)}">`).join('')}</datalist>`):''}</div>`:''}
     <div class="secao-tit" style="margin-top:14px;font-size:16px">O que tem em cada coluna</div>
     <div class="map-grid">${Array.from({length:ncol},(_,i)=>`<div class="map-c"><b>${colLetra(i)} · ${esc(cab[i]||'(sem título)')}</b><select data-col="${i}" aria-label="Coluna ${colLetra(i)}">${opt('','Não usar',m[i])}${CAMPOS_LOTE.map(([k,n])=>opt(k,n,m[i])).join('')}</select><small>${esc(ex(i))||'—'}</small></div>`).join('')}</div>
     ${falta('vaca')?`<div class="erro" style="margin-top:10px">Escolha qual coluna tem o número da vaca.</div>`:''}
   </div></div>`;
   const re=()=>{IMP.feito=null;desenharImp()};
   const sa=$('#impAba');if(sa)sa.onchange=e=>{IMP.aba=+e.target.value;prepAba();re()};
-  $('#impCab').onchange=e=>{IMP.cab=+e.target.value;IMP.map=mapaAuto(a.linhas[IMP.cab]);re()};
-  $('#padRod').onchange=e=>{IMP.pad.rodada=e.target.value.trim();re()};
+  $('#impCab').onchange=e=>{IMP.cab=+e.target.value;IMP.map=mapaPlan(a.linhas,IMP.cab);IMP.manual=new Set();IMP.pfix={};re()};
+  const pr=$('#padRod');if(pr)pr.onchange=e=>{IMP.pad.rodada=e.target.value.trim();re()};
   const pd=$('#padData');if(pd)pd.onchange=e=>{IMP.pad.data=e.target.value;re()};
   const pt=$('#padTouro');if(pt)pt.onchange=e=>{IMP.pad.touro=e.target.value.trim();re()};
-  $$('[data-col]',el).forEach(s=>s.onchange=()=>{const i=+s.dataset.col,v=s.value;if(v)IMP.map=IMP.map.map((x,j)=>j!==i&&x===v?'':x);IMP.map[i]=v;re()});
-  el.onclick=e=>{const b=e.target.closest('[data-esc]');if(b){IMP.esc[b.dataset.esc]=b.dataset.v;re()}};
+  const pp=$('#padDataPeso');if(pp)pp.onchange=e=>{const v=e.target.value;IMP.pad.dataPeso=v&&v<=hoje()?v:'';if(v>hoje())toast('A data da pesagem não pode ser no futuro',true);re()};
+  const nv=$('#impNovas');if(nv)nv.onchange=e=>{IMP.semNovas=!e.target.checked;re()};
+  const ia=$('#ehIA');if(ia)ia.onclick=()=>{IMP.manual.add('data');re()};
+  $$('[data-col]',el).forEach(s=>s.onchange=()=>{const i=+s.dataset.col,v=s.value;if(v)IMP.map=IMP.map.map((x,j)=>j!==i&&x===v?'':x);IMP.map[i]=v;if(v==='data')IMP.manual.add('data');else if(!IMP.map.includes('data'))IMP.manual.delete('data');re()});
+  const usaPeso=ref=>{const inp=$(`[data-pval="${ref}"]`,el);const n=lerNum(inp&&inp.value);if(!(n>0)){toast('Digite o peso certo em kg (ex.: 585)',true);inp&&inp.focus();return}IMP.pfix[ref]=String(inp.value).trim();re()};
+  $$('[data-pval]',el).forEach(i=>i.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();usaPeso(i.dataset.pval)}});
+  el.onclick=e=>{const b=e.target.closest('[data-esc]');if(b){IMP.esc[b.dataset.esc]=b.dataset.v;return re()}
+    const ok=e.target.closest('[data-pok]');if(ok)return usaPeso(ok.dataset.pok);
+    const sk=e.target.closest('[data-pskip]');if(sk){IMP.pfix[sk.dataset.pskip]='pular';return re()}};
   const ou=$('#outraPlan');if(ou)ou.onclick=()=>{IMP=null;el.innerHTML='';$('#arqPlan').click()};
   const dn=$('#deNovo');if(dn)dn.onclick=()=>{$('#impPrev').classList.remove('oculto');dn.remove()};
   const mostraFeito=()=>{const fc=$('#impFeito');if(fc){fc.scrollIntoView({block:'start'});window.scrollBy(0,-80)}};
-  $('#impLote').onclick=async()=>{if(!ehAdm())return;const L2=linhasIMP();const R2=processarLote(L2,{escolhas:IMP.esc,temData:IMP.map.includes('data')});
-    if(R2.perguntas.length)return toast('Responda antes as perguntas em laranja (ex.: a 102 é a 102R?)',true);
+  $('#impLote').onclick=async()=>{if(!ehAdm())return;const L2=linhasIMP();const R2=processarLote(L2,opIMP());
+    const md2=modoIMP();if(md2.pesagem&&!IMP.map.includes('dataPeso')&&!IMP.pad.dataPeso){toast('Escolha a data da pesagem',true);const d=$('#padDataPeso');if(d){d.scrollIntoView({block:'center'});d.focus()}return}
+    if(R2.perguntas.length||R2.pergPeso.length){toast('Responda antes as perguntas em laranja'+(R2.perguntas.length?' (ex.: a '+R2.perguntas[0].txt+' é a '+R2.perguntas[0].sug+'?)':' (peso fora do normal)'),true);const q=$('.perg [data-esc], .perg [data-pval]',el);if(q){q.closest('.perg').scrollIntoView({block:'center'});if(q.dataset.pval!=null)q.focus()}return}
     if(!R2.mudou){toast(R2.erros.length?'Nenhuma linha pôde ser importada':'Nada novo: tudo já estava no app',!!R2.erros.length);IMP.feito=R2;IMP.feito.erros=R2.erros;desenharImp();return mostraFeito()}
     if(R2.erros.length&&!await confirmar('Importar mesmo assim?',`${pl(R2.erros.length,'linha com problema será pulada','linhas com problema serão puladas')}. As outras serão importadas.`,'Importar','preto'))return;
-    const F2=processarLote(L2,{escolhas:IMP.esc,temData:IMP.map.includes('data'),aplicar:true});IMP.feito=F2;toast('Planilha importada');desenharImp();mostraFeito()};
+    const F2=processarLote(L2,opIMP({aplicar:true}));IMP.feito=F2;toast(F2.modo==='pesagem'?'Pesagem importada':'Planilha importada');desenharImp();mostraFeito()};
 }
 /* =========================================================
    ROTEADOR
